@@ -177,6 +177,48 @@ DWORD GetWindowCloakedFlags(HWND hwnd) {
     return SUCCEEDED(hr) ? cloaked : 0;
 }
 
+bool IsWindowFullscreen(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
+
+    std::wstring cls = GetWindowClass(hwnd);
+    if (cls == L"Progman" || cls == L"WorkerW" ||
+        cls == L"Shell_TrayWnd" || cls == L"Shell_SecondaryTrayWnd") {
+        return false;
+    }
+
+    RECT rc{};
+    if (!GetWindowRect(hwnd, &rc)) return false;
+    HMONITOR hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hmon, &mi)) return false;
+
+    bool coversMonitor = rc.left <= mi.rcMonitor.left &&
+                         rc.top <= mi.rcMonitor.top &&
+                         rc.right >= mi.rcMonitor.right &&
+                         rc.bottom >= mi.rcMonitor.bottom;
+    if (!coversMonitor) return false;
+
+    // Maximized normal windows on a taskbar-less secondary monitor also cover rcMonitor.
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    if (IsZoomed(hwnd) && (style & WS_CAPTION) == WS_CAPTION) {
+        return false;
+    }
+    return true;
+}
+
+bool IsUserInFullscreenApp() {
+    QUERY_USER_NOTIFICATION_STATE quns = QUNS_ACCEPTS_NOTIFICATIONS;
+    if (SUCCEEDED(SHQueryUserNotificationState(&quns))) {
+        if (quns == QUNS_BUSY ||
+            quns == QUNS_RUNNING_D3D_FULL_SCREEN ||
+            quns == QUNS_PRESENTATION_MODE) {
+            return true;
+        }
+    }
+    return IsWindowFullscreen(GetForegroundWindow());
+}
+
 bool IsTaskbarCandidateWindow(HWND hwnd, ScopeMode scope, bool alreadyTracked) {
     if (!hwnd || !IsWindow(hwnd)) return false;
 
@@ -294,6 +336,7 @@ void RefreshTaskbarButton(HWND hwnd) {
 
 void ApplyUngroupToWindow(HWND hwnd, bool forceRefreshTab) {
     if (!g_app.settings.enabled) return;
+    if (!forceRefreshTab && (IsUserInFullscreenApp() || IsWindowFullscreen(hwnd))) return;
 
     auto it = g_app.tracked.find(hwnd);
     bool alreadyTracked = (it != g_app.tracked.end());
@@ -423,6 +466,7 @@ void CleanupLegacyChromeGhostButtons() {
 
 void ScanAllWindows(bool forceRefreshTab) {
     if (g_app.sweepInProgress) return;
+    if (!forceRefreshTab && IsUserInFullscreenApp()) return;
     g_app.sweepInProgress = true;
 
     PruneInvalidWindows();
@@ -856,12 +900,14 @@ void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject,
     if (!g_app.settings.enabled) return;
 
     if (event == EVENT_OBJECT_SHOW) {
-        if (IsTaskbarCandidateWindow(hwnd, g_app.settings.scope, g_app.tracked.count(hwnd) > 0)) {
+        if (!IsWindowFullscreen(hwnd) &&
+            IsTaskbarCandidateWindow(hwnd, g_app.settings.scope, g_app.tracked.count(hwnd) > 0)) {
             g_app.pendingSettle[hwnd] = GetTickCount64() + kSettleDelayMs;
             SetTimer(g_app.hwnd, kTimerSettle, 80, nullptr);
         }
     } else if (event == EVENT_SYSTEM_FOREGROUND) {
-        if (!g_app.tracked.count(hwnd) &&
+        if (!IsUserInFullscreenApp() && !IsWindowFullscreen(hwnd) &&
+            !g_app.tracked.count(hwnd) &&
             IsTaskbarCandidateWindow(hwnd, g_app.settings.scope, false)) {
             ApplyUngroupToWindow(hwnd, false);
         }
@@ -886,6 +932,10 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 
     case WM_TIMER:
         if (wParam == kTimerSettle) {
+            if (IsUserInFullscreenApp()) {
+                KillTimer(hwnd, kTimerSettle);
+                return 0;
+            }
             ULONGLONG now = GetTickCount64();
             std::vector<HWND> ready;
             for (const auto& [h, due] : g_app.pendingSettle) {
@@ -899,7 +949,10 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 KillTimer(hwnd, kTimerSettle);
             }
         } else if (wParam == kTimerSweep) {
-            if (g_app.settings.enabled) {
+            if (g_app.settings.enabled && !IsUserInFullscreenApp()) {
+                if (!g_app.pendingSettle.empty()) {
+                    SetTimer(hwnd, kTimerSettle, 80, nullptr);
+                }
                 ScanAllWindows(false);
                 g_app.uiaTickToggle = !g_app.uiaTickToggle;
                 if (g_app.uiaTickToggle && g_app.settings.restoreOrderOnRestart) {
